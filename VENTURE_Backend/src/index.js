@@ -17,25 +17,29 @@ const bcrypt = require('bcryptjs');
 
 const logger = require('./utils/logger');
 const prisma = require('./db');
+const jwt = require('jsonwebtoken');
+const { initSocket } = require('./services/socket');
+const { connectRedis } = require('./services/redis');
 
 const app = express();
 const server = http.createServer(app);
 
-// ── SESSION STORAGE ──────────────────────────
-const sessions = new Map();
-
+// ── SESSION TOKENS (JWT) ──────────────────────
+// Switched from an in-memory session Map to real JWTs so tokens issued here
+// are also valid against routes/* (live.js, auth.js) and the socket.io auth
+// middleware in services/socket.js, which all already expect a JWT signed
+// with JWT_SECRET carrying { userId }. Shape returned to clients is unchanged.
 function createSession(userId) {
-  const token = 'token_' + Math.random().toString(36).slice(2) + '_' + Date.now();
-  sessions.set(token, { userId, createdAt: Date.now() });
-  return token;
+  return jwt.sign({ userId }, process.env.JWT_SECRET, { expiresIn: '30d' });
 }
 
 function getSessionUser(token) {
-  const session = sessions.get(token);
-  if (!session || Date.now() - session.createdAt > 7 * 24 * 60 * 60 * 1000) {
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    return decoded.userId;
+  } catch (err) {
     return null;
   }
-  return session.userId;
 }
 
 // ── SECURITY HEADERS ──────────────────────────
@@ -801,6 +805,9 @@ app.post('/api/posts/:id/like', requireAuth, async (req, res) => {
   }
 });
 
+// ── LIVE STREAMING API (routes/live.js) ───────
+app.use('/api/live', require('./routes/live'));
+
 // ── 404 ───────────────────────────────────────
 app.use((req, res) => res.status(404).json({ error: 'Route not found' }));
 
@@ -818,6 +825,10 @@ async function start() {
     // Test DB connection
     await prisma.$queryRaw`SELECT 1`;
     logger.info('✓ Database connected');
+
+    await connectRedis();
+    initSocket(server);
+    logger.info('✓ Socket.io initialized');
 
     server.listen(PORT, '0.0.0.0', () => {
       logger.info(`🚀 VENTURE API running on port ${PORT}`);
