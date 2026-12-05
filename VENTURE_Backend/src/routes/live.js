@@ -19,6 +19,7 @@ const { PrismaClient } = require('@prisma/client');
 const { authenticate, optionalAuth, requireCreator } = require('../middleware/auth');
 const { getIO } = require('../services/socket');
 const { paginate } = require('../utils/pagination');
+const { signRtmpPath } = require('../utils/rtmpSign');
 const prisma = new PrismaClient();
 
 // ── CREATE / START STREAM ─────────────────────
@@ -40,10 +41,13 @@ router.post('/', authenticate, requireCreator, async (req, res) => {
     }
   });
 
+  const streamPath = `/live/${stream.streamKey}`;
+  const sign = signRtmpPath(streamPath);
+
   res.status(201).json({
     stream,
     streamKey: stream.streamKey,
-    rtmpUrl: `${process.env.RTMP_SERVER_URL}/${stream.streamKey}`,
+    rtmpUrl: `${process.env.RTMP_SERVER_URL}/${stream.streamKey}?sign=${sign}`,
     instructions: 'Use OBS or Streamlabs with the RTMP URL and stream key to go live'
   });
 });
