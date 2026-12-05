@@ -496,6 +496,8 @@ model Comment {
   likesCount   Int      @default(0)
   repliesCount Int      @default(0)
   isEdited     Boolean  @default(false)
+  isFlagged    Boolean  @default(false)
+  flaggedAt    DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
