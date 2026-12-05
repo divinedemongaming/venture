@@ -10,7 +10,7 @@ const express = require('express');
 const router = express.Router();
 const { PrismaClient } = require('@prisma/client');
 const { authenticate } = require('../middleware/auth');
-const { logger } = require('../utils/logger');
+const logger = require('../utils/logger');
 
 const prisma = new PrismaClient();
 
@@ -200,6 +200,32 @@ router.delete('/schedule/:id', authenticate, async (req, res) => {
   }
 });
 
+// ─── Update a scheduled drop ─────────────────────────────────────────────────
+router.put('/schedule/:id', authenticate, async (req, res) => {
+  try {
+    const drop = await prisma.scheduledDrop.findUnique({ where: { id: req.params.id } });
+    if (!drop || drop.creatorId !== req.user.id) return res.status(403).json({ error: 'Not authorized' });
+
+    const { scheduledFor, timezone, title } = req.body;
+    const data = {};
+    if (scheduledFor !== undefined) data.scheduledFor = new Date(scheduledFor);
+    if (timezone !== undefined) data.timezone = timezone;
+    if (title !== undefined) data.title = title;
+
+    const updated = await prisma.scheduledDrop.update({ where: { id: req.params.id }, data });
+
+    // Keep the underlying content's scheduledFor in sync if it changed.
+    if (scheduledFor !== undefined) {
+      const model = drop.contentType === 'post' ? prisma.post : drop.contentType === 'reel' ? prisma.reel : prisma.story;
+      await model.update({ where: { id: drop.contentId }, data: { scheduledFor: new Date(scheduledFor) } }).catch(() => null);
+    }
+
+    res.json({ drop: updated });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to update scheduled drop' });
+  }
+});
+
 // ─── Collections ──────────────────────────────────────────────────────────────
 router.get('/collections', authenticate, async (req, res) => {
   try {
@@ -244,6 +270,25 @@ router.get('/comments/pending', authenticate, async (req, res) => {
   }
 });
 
+// Alias of /comments/pending under the path Studio's contentService actually
+// calls. Same query, just not nested under "pending".
+router.get('/comments', authenticate, async (req, res) => {
+  try {
+    const pending = await prisma.pendingComment.findMany({
+      where: { OR: [
+        { post: { authorId: req.user.id } },
+        { reel: { authorId: req.user.id } },
+      ]},
+      include: { author: { select: { id: true, username: true, displayName: true, avatarUrl: true } } },
+      orderBy: { createdAt: 'asc' },
+      take: 50,
+    });
+    res.json({ pending });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to load comments' });
+  }
+});
+
 router.post('/comments/pending/:id/approve', authenticate, async (req, res) => {
   try {
     const pending = await prisma.pendingComment.findUnique({ where: { id: req.params.id } });
@@ -266,6 +311,81 @@ router.delete('/comments/pending/:id', authenticate, async (req, res) => {
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: 'Failed to reject comment' });
+  }
+});
+
+// Alias of POST /comments/pending/:id/approve under the path Studio calls.
+router.post('/comments/:id/approve', authenticate, async (req, res) => {
+  try {
+    const pending = await prisma.pendingComment.findUnique({ where: { id: req.params.id } });
+    if (!pending) return res.status(404).json({ error: 'Not found' });
+
+    await prisma.comment.create({
+      data: { authorId: pending.authorId, content: pending.content, postId: pending.postId, reelId: pending.reelId }
+    });
+    await prisma.pendingComment.delete({ where: { id: req.params.id } });
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to approve comment' });
+  }
+});
+
+// "Reject" a pending comment -- same effect as the DELETE route above
+// (pending comments are pre-publish, so rejecting = discarding), exposed
+// under the path/verb Studio calls instead.
+router.post('/comments/:id/reject', authenticate, async (req, res) => {
+  try {
+    await prisma.pendingComment.delete({ where: { id: req.params.id } });
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to reject comment' });
+  }
+});
+
+// Flag an ALREADY-PUBLISHED comment for moderation review (distinct from
+// reject, which only applies to PendingComment rows pre-publish). Persists
+// on the real Comment row -- see isFlagged/flaggedAt migration.
+router.post('/comments/:id/flag', authenticate, async (req, res) => {
+  try {
+    const comment = await prisma.comment.findUnique({ where: { id: req.params.id } });
+    if (!comment) return res.status(404).json({ error: 'Comment not found' });
+
+    const updated = await prisma.comment.update({
+      where: { id: req.params.id },
+      data: { isFlagged: true, flaggedAt: new Date() }
+    });
+    res.json({ comment: updated });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to flag comment' });
+  }
+});
+
+// Bulk moderate pending comments: { ids: [...], action: 'approve'|'reject' }
+router.post('/comments/bulk', authenticate, async (req, res) => {
+  try {
+    const { ids = [], action } = req.body;
+    if (!Array.isArray(ids) || !ids.length) return res.status(400).json({ error: 'ids required' });
+    if (!['approve', 'reject'].includes(action)) return res.status(400).json({ error: "action must be 'approve' or 'reject'" });
+
+    const results = { succeeded: [], failed: [] };
+    for (const id of ids) {
+      try {
+        if (action === 'approve') {
+          const pending = await prisma.pendingComment.findUnique({ where: { id } });
+          if (!pending) { results.failed.push(id); continue; }
+          await prisma.comment.create({
+            data: { authorId: pending.authorId, content: pending.content, postId: pending.postId, reelId: pending.reelId }
+          });
+        }
+        await prisma.pendingComment.delete({ where: { id } });
+        results.succeeded.push(id);
+      } catch {
+        results.failed.push(id);
+      }
+    }
+    res.json(results);
+  } catch (err) {
+    res.status(500).json({ error: 'Bulk moderation failed' });
   }
 });
 
@@ -303,6 +423,140 @@ router.get('/matches/:contentId', authenticate, async (req, res) => {
 
   const matches = await getMatchReport(req.params.contentId);
   res.json({ contentId: req.params.contentId, matches, count: matches.length });
+});
+
+// ─── Generic content item ops (auto-detects post vs reel vs story) ──────────
+// Placed at the very end of the file, deliberately: these are 1-segment
+// param routes ('/:id'), and Express matches in registration order, so they
+// must come after every other literal 1-segment route above (library,
+// scheduled, collections, comments) or a request to e.g. GET /content/library
+// would get swallowed here with id="library" instead.
+async function findOwnedContentItem(id, userId) {
+  const post = await prisma.post.findUnique({ where: { id } });
+  if (post) return post.authorId === userId ? { item: post, type: 'post' } : { item: null, type: 'post', forbidden: true };
+  const reel = await prisma.reel.findUnique({ where: { id } });
+  if (reel) return reel.authorId === userId ? { item: reel, type: 'reel' } : { item: null, type: 'reel', forbidden: true };
+  const story = await prisma.story.findUnique({ where: { id } });
+  if (story) return story.authorId === userId ? { item: story, type: 'story' } : { item: null, type: 'story', forbidden: true };
+  return { item: null, type: null };
+}
+
+function modelFor(type) {
+  return type === 'post' ? prisma.post : type === 'reel' ? prisma.reel : prisma.story;
+}
+
+router.get('/:id', authenticate, async (req, res) => {
+  try {
+    const { item, type, forbidden } = await findOwnedContentItem(req.params.id, req.user.id);
+    if (forbidden) return res.status(403).json({ error: 'Not authorized' });
+    if (!item) return res.status(404).json({ error: 'Not found' });
+    res.json({ item, contentType: type });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to load content item' });
+  }
+});
+
+router.put('/:id', authenticate, async (req, res) => {
+  try {
+    const { item, type, forbidden } = await findOwnedContentItem(req.params.id, req.user.id);
+    if (forbidden) return res.status(403).json({ error: 'Not authorized' });
+    if (!item) return res.status(404).json({ error: 'Not found' });
+
+    // Keep this deliberately narrow rather than forwarding req.body
+    // wholesale -- same allow-listing approach as the existing
+    // /posts/:id/settings and /reels/:id/settings routes.
+    const common = ['visibility', 'contentRating', 'commentsMode', 'tipsEnabled', 'tags', 'gameTag', 'customThumbnail'];
+    const perType = { post: ['content', 'paidUnlockPrice', 'dropCountdownMsg'], reel: ['caption'], story: ['content'] };
+    const allowed = [...common, ...(perType[type] || [])];
+
+    const updates = {};
+    for (const key of allowed) {
+      if (req.body[key] !== undefined) updates[key] = req.body[key];
+    }
+
+    const updated = await modelFor(type).update({ where: { id: item.id }, data: updates });
+    res.json({ item: updated, contentType: type });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to update content item' });
+  }
+});
+
+router.delete('/:id', authenticate, async (req, res) => {
+  try {
+    const { item, type, forbidden } = await findOwnedContentItem(req.params.id, req.user.id);
+    if (forbidden) return res.status(403).json({ error: 'Not authorized' });
+    if (!item) return res.status(404).json({ error: 'Not found' });
+
+    await modelFor(type).delete({ where: { id: item.id } });
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to delete content item' });
+  }
+});
+
+router.post('/:id/publish', authenticate, async (req, res) => {
+  try {
+    const { item, type, forbidden } = await findOwnedContentItem(req.params.id, req.user.id);
+    if (forbidden) return res.status(403).json({ error: 'Not authorized' });
+    if (!item) return res.status(404).json({ error: 'Not found' });
+
+    const updated = await modelFor(type).update({ where: { id: item.id }, data: { isPublished: true } });
+    res.json({ item: updated, contentType: type });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to publish content item' });
+  }
+});
+
+router.post('/:id/unpublish', authenticate, async (req, res) => {
+  try {
+    const { item, type, forbidden } = await findOwnedContentItem(req.params.id, req.user.id);
+    if (forbidden) return res.status(403).json({ error: 'Not authorized' });
+    if (!item) return res.status(404).json({ error: 'Not found' });
+
+    const updated = await modelFor(type).update({ where: { id: item.id }, data: { isPublished: false } });
+    res.json({ item: updated, contentType: type });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to unpublish content item' });
+  }
+});
+
+// ─── Bulk ops ─────────────────────────────────────────────────────────────────
+// Body: { ids: [...] }. Each id is independently type-detected and
+// ownership-checked, same as the single-item routes above.
+router.post('/bulk-delete', authenticate, async (req, res) => {
+  try {
+    const { ids = [] } = req.body;
+    if (!Array.isArray(ids) || !ids.length) return res.status(400).json({ error: 'ids required' });
+
+    const results = { succeeded: [], failed: [] };
+    for (const id of ids) {
+      const { item, type, forbidden } = await findOwnedContentItem(id, req.user.id).catch(() => ({ item: null }));
+      if (!item || forbidden) { results.failed.push(id); continue; }
+      await modelFor(type).delete({ where: { id } });
+      results.succeeded.push(id);
+    }
+    res.json(results);
+  } catch (err) {
+    res.status(500).json({ error: 'Bulk delete failed' });
+  }
+});
+
+router.post('/bulk-unpublish', authenticate, async (req, res) => {
+  try {
+    const { ids = [] } = req.body;
+    if (!Array.isArray(ids) || !ids.length) return res.status(400).json({ error: 'ids required' });
+
+    const results = { succeeded: [], failed: [] };
+    for (const id of ids) {
+      const { item, type, forbidden } = await findOwnedContentItem(id, req.user.id).catch(() => ({ item: null }));
+      if (!item || forbidden) { results.failed.push(id); continue; }
+      await modelFor(type).update({ where: { id }, data: { isPublished: false } });
+      results.succeeded.push(id);
+    }
+    res.json(results);
+  } catch (err) {
+    res.status(500).json({ error: 'Bulk unpublish failed' });
+  }
 });
 
 module.exports = router;
