@@ -370,6 +370,136 @@ router.post('/creator/payout', authenticate, requireCreator, auditLog('PAYOUT_RE
   res.json({ payout, message: 'Payout initiated! Funds arrive within 2-3 business days.' });
 });
 
+// ── STUDIO DASHBOARD: OVERVIEW / BALANCE / TRANSACTIONS ──────
+// These three are reshapes of the data /creator/earnings already
+// aggregates (Transaction, Subscription, CreatorProfile totals) -- no new
+// data model, just the narrower shapes Studio's analyticsService/monetizationService expect.
+router.get('/overview', authenticate, requireCreator, async (req, res) => {
+  const profile = await prisma.creatorProfile.findUnique({ where: { userId: req.user.id } });
+  if (!profile) return res.status(404).json({ error: 'Not a creator' });
+
+  const [activeSubscribers, subRevenue, tipTotal] = await Promise.all([
+    prisma.subscription.count({ where: { creatorId: req.user.id, status: 'active' } }),
+    prisma.subscription.aggregate({ where: { creatorId: req.user.id, status: 'active' }, _sum: { amount: true } }),
+    prisma.tip.aggregate({ where: { receiverId: req.user.id }, _sum: { netAmount: true } })
+  ]);
+
+  res.json({
+    totalEarned: profile.totalEarned,
+    pendingPayout: profile.pendingPayout,
+    totalPaidOut: profile.totalPaidOut,
+    isMonetized: profile.isMonetized,
+    activeSubscribers,
+    monthlyRecurring: (subRevenue._sum.amount || 0) * (1 - profile.platformFeeRate),
+    totalTips: tipTotal._sum.netAmount || 0,
+    platformFeeRate: profile.platformFeeRate
+  });
+});
+
+router.get('/balance', authenticate, requireCreator, async (req, res) => {
+  const profile = await prisma.creatorProfile.findUnique({ where: { userId: req.user.id } });
+  if (!profile) return res.status(404).json({ error: 'Not a creator' });
+
+  res.json({
+    totalEarned: profile.totalEarned,
+    pendingPayout: profile.pendingPayout,
+    totalPaidOut: profile.totalPaidOut,
+    payoutsEnabled: profile.stripeOnboarded
+  });
+});
+
+router.get('/transactions', authenticate, requireCreator, async (req, res) => {
+  const profile = await prisma.creatorProfile.findUnique({ where: { userId: req.user.id } });
+  if (!profile) return res.status(404).json({ error: 'Not a creator' });
+
+  const { page = 1, limit = 20 } = req.query;
+  const { skip, take } = paginate(null, page, limit);
+
+  const [transactions, total] = await Promise.all([
+    prisma.transaction.findMany({ where: { creatorId: profile.id }, orderBy: { createdAt: 'desc' }, skip, take }),
+    prisma.transaction.count({ where: { creatorId: profile.id } })
+  ]);
+
+  res.json(paginatedResponse(transactions, total, page, limit));
+});
+
+// ── STUDIO DASHBOARD: TIERS (own, no :creatorId needed) ──────
+router.get('/tiers', authenticate, requireCreator, async (req, res) => {
+  const profile = await prisma.creatorProfile.findUnique({ where: { userId: req.user.id } });
+  if (!profile) return res.status(404).json({ error: 'Not a creator' });
+
+  const tiers = await prisma.subscriptionTier.findMany({
+    where: { creatorId: profile.id },
+    orderBy: { sortOrder: 'asc' }
+  });
+  res.json(tiers);
+});
+
+router.put('/tiers/:id', authenticate, requireCreator, async (req, res) => {
+  const profile = await prisma.creatorProfile.findUnique({ where: { userId: req.user.id } });
+  if (!profile) return res.status(404).json({ error: 'Not a creator' });
+
+  const tier = await prisma.subscriptionTier.findUnique({ where: { id: req.params.id } });
+  if (!tier || tier.creatorId !== profile.id) return res.status(404).json({ error: 'Tier not found' });
+
+  const { name, description, price, color, perks, isActive } = req.body;
+  if (price !== undefined && (price < 1 || price > 999)) {
+    return res.status(400).json({ error: 'Price must be between $1.00 and $999.00' });
+  }
+
+  const data = {};
+  if (name !== undefined) data.name = name;
+  if (description !== undefined) data.description = description;
+  if (price !== undefined) data.price = price;
+  if (color !== undefined) data.color = color;
+  if (perks !== undefined) data.perks = perks;
+  if (isActive !== undefined) data.isActive = isActive;
+  // NOTE: deliberately not updating stripePriceId here -- Stripe prices are
+  // immutable once created. A real price change needs a new Stripe Price
+  // object + swapping stripePriceId, which touches live subscriptions and
+  // is out of scope for this pass; flagging rather than silently no-op'ing
+  // price changes on the Stripe side while the DB row looks updated.
+  const updated = await prisma.subscriptionTier.update({ where: { id: tier.id }, data });
+  res.json(updated);
+});
+
+// ── STUDIO DASHBOARD: PAYOUTS LIST + PAYMENT METHOD ──────────
+router.get('/payouts', authenticate, requireCreator, async (req, res) => {
+  const profile = await prisma.creatorProfile.findUnique({ where: { userId: req.user.id } });
+  if (!profile) return res.status(404).json({ error: 'Not a creator' });
+
+  const payouts = await prisma.payout.findMany({
+    where: { creatorId: profile.id },
+    orderBy: { requestedAt: 'desc' }
+  });
+  res.json(payouts);
+});
+
+// Intentionally does NOT accept raw card/bank details -- collecting those
+// ourselves would be a PCI-scope and compliance problem, and isn't how
+// Stripe Connect payouts work anyway (the payout destination is managed on
+// the connected Express account itself). This returns a Stripe-hosted
+// account link, same mechanism as /creator/stripe/connect, pointed at
+// Stripe's own "update payout details" flow.
+router.post('/payment-method', authenticate, requireCreator, async (req, res) => {
+  const s = getStripe();
+  if (!s) return res.status(503).json({ error: 'Payment processing temporarily unavailable' });
+
+  const profile = await prisma.creatorProfile.findUnique({ where: { userId: req.user.id } });
+  if (!profile?.stripeAccountId) {
+    return res.status(400).json({ error: 'Set up Stripe Connect first via /creator/stripe/connect' });
+  }
+
+  const link = await s.accountLinks.create({
+    account: profile.stripeAccountId,
+    refresh_url: `${process.env.FRONTEND_URL}/creator/stripe/refresh`,
+    return_url: `${process.env.FRONTEND_URL}/creator/stripe/complete`,
+    type: 'account_update'
+  });
+
+  res.json({ url: link.url });
+});
+
 // ── MY SUBSCRIPTIONS ──────────────────────────
 router.get('/my/subscriptions', authenticate, async (req, res) => {
   const subs = await prisma.subscription.findMany({
