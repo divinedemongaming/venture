@@ -13,34 +13,14 @@ const helmet = require('helmet');
 const morgan = require('morgan');
 const compression = require('compression');
 const fs = require('fs');
-const bcrypt = require('bcryptjs');
 
 const logger = require('./utils/logger');
 const prisma = require('./db');
-const jwt = require('jsonwebtoken');
 const { initSocket } = require('./services/socket');
 const { connectRedis } = require('./services/redis');
 
 const app = express();
 const server = http.createServer(app);
-
-// ── SESSION TOKENS (JWT) ──────────────────────
-// Switched from an in-memory session Map to real JWTs so tokens issued here
-// are also valid against routes/* (live.js, auth.js) and the socket.io auth
-// middleware in services/socket.js, which all already expect a JWT signed
-// with JWT_SECRET carrying { userId }. Shape returned to clients is unchanged.
-function createSession(userId) {
-  return jwt.sign({ userId }, process.env.JWT_SECRET, { expiresIn: '30d' });
-}
-
-function getSessionUser(token) {
-  try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    return decoded.userId;
-  } catch (err) {
-    return null;
-  }
-}
 
 // ── SECURITY HEADERS ──────────────────────────
 app.use(helmet({
@@ -79,24 +59,14 @@ app.use(cors({
   exposedHeaders: ['X-RateLimit-Limit', 'X-RateLimit-Remaining']
 }));
 
+// ── STRIPE WEBHOOKS (raw body, must precede express.json) ────
+app.use('/api/webhooks', express.raw({ type: 'application/json' }), require('./routes/webhooks'));
+
 // ── BODY PARSING ──────────────────────────────
 app.use(compression());
 app.use(morgan('combined', { stream: { write: msg => logger.info(msg.trim()) } }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
-
-// ── AUTH MIDDLEWARE ──────────────────────────
-function requireAuth(req, res, next) {
-  const auth = req.headers.authorization;
-  if (!auth) return res.status(401).json({ error: 'Unauthorized' });
-
-  const token = auth.replace('Bearer ', '');
-  const userId = getSessionUser(token);
-  if (!userId) return res.status(401).json({ error: 'Invalid token' });
-
-  req.userId = userId;
-  next();
-}
 
 // ── HOME PAGE ──────────────────────────────────
 app.get('/', (req, res) => {
@@ -571,242 +541,35 @@ app.get('/health', (req, res) => {
   });
 });
 
-// ── AUTH API ──────────────────────────────────
-app.post('/api/auth/register', async (req, res) => {
-  try {
-    const { username, email, password, displayName } = req.body;
-
-    if (!username || !email || !password || !displayName) {
-      return res.status(400).json({ error: 'Missing required fields' });
-    }
-
-    // Check if user exists
-    const existingUser = await prisma.user.findFirst({
-      where: {
-        OR: [
-          { username: username.toLowerCase() },
-          { email: email.toLowerCase() }
-        ]
-      }
-    });
-
-    if (existingUser) {
-      return res.status(400).json({ error: 'Username or email already taken' });
-    }
-
-    // Hash password
-    const passwordHash = await bcrypt.hash(password, 10);
-
-    // Create user
-    const user = await prisma.user.create({
-      data: {
-        username: username.toLowerCase(),
-        displayName,
-        email: email.toLowerCase(),
-        passwordHash
-      }
-    });
-
-    const token = createSession(user.id);
-
-    res.status(201).json({
-      success: true,
-      token,
-      user: {
-        id: user.id,
-        username: user.username,
-        displayName: user.displayName,
-        email: user.email
-      }
-    });
-  } catch (err) {
-    logger.error('Register error:', err);
-    res.status(500).json({ error: 'Failed to create account' });
-  }
-});
-
-app.post('/api/auth/login', async (req, res) => {
-  try {
-    const { identifier, password } = req.body;
-
-    if (!identifier || !password) {
-      return res.status(400).json({ error: 'Email and password required' });
-    }
-
-    // Find user
-    const user = await prisma.user.findFirst({
-      where: {
-        OR: [
-          { username: identifier.toLowerCase() },
-          { email: identifier.toLowerCase() }
-        ]
-      }
-    });
-
-    if (!user) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
-
-    // Check password
-    const isPasswordValid = await bcrypt.compare(password, user.passwordHash || '');
-
-    if (!isPasswordValid) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
-
-    const token = createSession(user.id);
-
-    res.json({
-      success: true,
-      token,
-      user: {
-        id: user.id,
-        username: user.username,
-        displayName: user.displayName,
-        email: user.email
-      }
-    });
-  } catch (err) {
-    logger.error('Login error:', err);
-    res.status(500).json({ error: 'Failed to sign in' });
-  }
-});
-
-// ── USER API ──────────────────────────────────
-app.get('/api/users/me', requireAuth, async (req, res) => {
-  try {
-    const user = await prisma.user.findUnique({
-      where: { id: req.userId }
-    });
-
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    res.json({
-      id: user.id,
-      username: user.username,
-      displayName: user.displayName,
-      email: user.email,
-      followers: user.followersCount,
-      following: user.followingCount
-    });
-  } catch (err) {
-    logger.error('Get user error:', err);
-    res.status(500).json({ error: 'Failed to fetch user' });
-  }
-});
-
-// ── POSTS API ─────────────────────────────────
-app.post('/api/posts', requireAuth, async (req, res) => {
-  try {
-    const { content } = req.body;
-
-    if (!content) {
-      return res.status(400).json({ error: 'Content required' });
-    }
-
-    const post = await prisma.post.create({
-      data: {
-        content,
-        authorId: req.userId
-      }
-    });
-
-    res.status(201).json({
-      id: post.id,
-      authorId: post.authorId,
-      content: post.content,
-      likes: post.likesCount,
-      commentCount: post.commentsCount,
-      createdAt: post.createdAt,
-      liked: false
-    });
-  } catch (err) {
-    logger.error('Create post error:', err);
-    res.status(500).json({ error: 'Failed to create post' });
-  }
-});
-
-app.get('/api/posts/feed', requireAuth, async (req, res) => {
-  try {
-    const posts = await prisma.post.findMany({
-      where: { isPublished: true },
-      include: { author: true },
-      orderBy: { createdAt: 'desc' },
-      take: 50
-    });
-
-    const feedPosts = posts.map(post => ({
-      id: post.id,
-      authorId: post.authorId,
-      author: post.author.username,
-      content: post.content,
-      likes: post.likesCount,
-      commentCount: post.commentsCount,
-      createdAt: post.createdAt,
-      liked: false
-    }));
-
-    res.json(feedPosts);
-  } catch (err) {
-    logger.error('Get feed error:', err);
-    res.status(500).json({ error: 'Failed to fetch feed' });
-  }
-});
-
-app.post('/api/posts/:id/like', requireAuth, async (req, res) => {
-  try {
-    const postId = req.params.id;
-
-    // Check if like exists
-    const existingLike = await prisma.like.findFirst({
-      where: {
-        userId: req.userId,
-        postId: postId
-      }
-    });
-
-    let post;
-
-    if (existingLike) {
-      // Unlike
-      await prisma.like.delete({
-        where: { id: existingLike.id }
-      });
-
-      post = await prisma.post.update({
-        where: { id: postId },
-        data: { likesCount: { decrement: 1 } }
-      });
-    } else {
-      // Like
-      await prisma.like.create({
-        data: {
-          userId: req.userId,
-          postId: postId
-        }
-      });
-
-      post = await prisma.post.update({
-        where: { id: postId },
-        data: { likesCount: { increment: 1 } }
-      });
-    }
-
-    res.json({
-      id: post.id,
-      likes: post.likesCount,
-      liked: !existingLike
-    });
-  } catch (err) {
-    logger.error('Like post error:', err);
-    res.status(500).json({ error: 'Failed to like post' });
-  }
-});
-
-// ── LIVE STREAMING API (routes/live.js) ───────
+// ── API ROUTERS (src/routes/*) ────────────────
+// All real API logic lives in src/routes/*.js (JWT auth via middleware/auth.js,
+// matching what the mobile/studio clients actually call). The old inline
+// auth/posts/users handlers that used to live here were a pre-router stub
+// (in-memory sessions, no 2FA/validation/etc.) and have been removed in favor
+// of the real routers below.
+app.use('/api/auth', require('./routes/auth'));
+app.use('/api/users', require('./routes/users'));
+app.use('/api/posts', require('./routes/posts'));
+app.use('/api/feed', require('./routes/feed'));
+app.use('/api/reels', require('./routes/reels'));
+app.use('/api/stories', require('./routes/stories'));
+app.use('/api/gaming', require('./routes/gaming'));
 app.use('/api/live', require('./routes/live'));
+app.use('/api/messages', require('./routes/messages'));
+app.use('/api/monetization', require('./routes/monetization'));
+app.use('/api/notifications', require('./routes/notifications'));
+app.use('/api/search', require('./routes/search'));
+app.use('/api/import', require('./routes/import'));
+app.use('/api/upload', require('./routes/upload'));
+app.use('/api/chat', require('./routes/chat'));
+app.use('/api/content', require('./routes/content'));
+app.use('/api/analytics', require('./routes/analytics'));
+app.use('/api/admin', require('./routes/admin'));
+app.use('/api/communities', require('./routes/communities'));
+app.use('/api/ownership', require('./routes/ownership'));
+// NOTE: /api/webhooks is mounted earlier (before express.json()) with a raw
+// body parser — Stripe signature verification needs the unparsed buffer.
+
 
 // ── 404 ───────────────────────────────────────
 app.use((req, res) => res.status(404).json({ error: 'Route not found' }));
