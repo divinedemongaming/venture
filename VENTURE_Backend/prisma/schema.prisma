@@ -391,6 +391,7 @@ model LiveStream {
   thumbnailUrl  String?
   streamKey     String       @unique @default(uuid())
   playbackUrl   String?
+  recordingPath String?      // local/S3 path of the recorded VOD file once the RTMP media server finishes writing it
   gameId        String?
   tags          String[]
   category      String?
