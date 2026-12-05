@@ -14,6 +14,7 @@
  *  Contact:  legal@divinedemongaming.com
  * ============================================================
  */
+const crypto = require('crypto');
 const router = require('express').Router();
 const { PrismaClient } = require('@prisma/client');
 const { authenticate, optionalAuth, requireCreator } = require('../middleware/auth');
@@ -21,6 +22,38 @@ const { getIO } = require('../services/socket');
 const { paginate } = require('../utils/pagination');
 const { signRtmpPath } = require('../utils/rtmpSign');
 const prisma = new PrismaClient();
+
+// Studio's stream-key UX is Twitch-style: one persistent RTMP key per
+// creator, not a fresh one every time you create a stream object. We keep
+// the one-row-per-session LiveStream model everywhere else (POST / still
+// makes a new row per "scheduled broadcast"), and layer this helper on top
+// just for the stream-key/regenerate-key endpoints: it reuses the creator's
+// most recent SCHEDULED/LIVE stream, or lazily creates one, so Studio always
+// has a single row to point OBS at without the user explicitly "creating a
+// stream" first.
+async function getOrCreateCurrentStream(userId) {
+  let stream = await prisma.liveStream.findFirst({
+    where: { hostId: userId, status: { in: ['SCHEDULED', 'LIVE'] } },
+    orderBy: { createdAt: 'desc' }
+  });
+  if (!stream) {
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    stream = await prisma.liveStream.create({
+      data: { hostId: userId, title: `${user.displayName || user.username}'s Stream`, status: 'SCHEDULED' }
+    });
+  }
+  return stream;
+}
+
+function withSignedRtmpUrl(stream) {
+  const streamPath = `/live/${stream.streamKey}`;
+  const sign = signRtmpPath(streamPath);
+  return {
+    streamId: stream.id,
+    streamKey: stream.streamKey,
+    rtmpUrl: `${process.env.RTMP_SERVER_URL}/${stream.streamKey}?sign=${sign}`
+  };
+}
 
 // ── CREATE / START STREAM ─────────────────────
 router.post('/', authenticate, requireCreator, async (req, res) => {
@@ -50,6 +83,31 @@ router.post('/', authenticate, requireCreator, async (req, res) => {
     rtmpUrl: `${process.env.RTMP_SERVER_URL}/${stream.streamKey}?sign=${sign}`,
     instructions: 'Use OBS or Streamlabs with the RTMP URL and stream key to go live'
   });
+});
+
+// ── CREATOR'S STREAM LIST ─────────────────────
+router.get('/my-streams', authenticate, requireCreator, async (req, res) => {
+  const streams = await prisma.liveStream.findMany({
+    where: { hostId: req.user.id },
+    orderBy: { createdAt: 'desc' },
+    include: { game: { select: { id: true, name: true, coverUrl: true } } }
+  });
+  res.json(streams);
+});
+
+// ── PERSISTENT STREAM KEY (Twitch-style, see getOrCreateCurrentStream) ──
+router.get('/stream-key', authenticate, requireCreator, async (req, res) => {
+  const stream = await getOrCreateCurrentStream(req.user.id);
+  res.json(withSignedRtmpUrl(stream));
+});
+
+router.post('/regenerate-key', authenticate, requireCreator, async (req, res) => {
+  const stream = await getOrCreateCurrentStream(req.user.id);
+  const updated = await prisma.liveStream.update({
+    where: { id: stream.id },
+    data: { streamKey: crypto.randomUUID() }
+  });
+  res.json(withSignedRtmpUrl(updated));
 });
 
 // ── GO LIVE (mark stream as live) ─────────────
@@ -113,6 +171,28 @@ router.post('/:streamId/end', authenticate, async (req, res) => {
   if (io) io.to(`live:${stream.id}`).emit('live:ended', { streamId: stream.id, duration });
 
   res.json({ message: 'Stream ended', duration });
+});
+
+// ── UPDATE STREAM METADATA ────────────────────
+router.put('/:streamId', authenticate, async (req, res) => {
+  const stream = await prisma.liveStream.findUnique({ where: { id: req.params.streamId } });
+  if (!stream) return res.status(404).json({ error: 'Stream not found' });
+  if (stream.hostId !== req.user.id) return res.status(403).json({ error: 'Not authorized' });
+
+  const { title, description, thumbnailUrl, gameId, tags, category, visibility, isRecorded, scheduledFor } = req.body;
+  const data = {};
+  if (title !== undefined) data.title = title;
+  if (description !== undefined) data.description = description;
+  if (thumbnailUrl !== undefined) data.thumbnailUrl = thumbnailUrl;
+  if (gameId !== undefined) data.gameId = gameId || null;
+  if (tags !== undefined) data.tags = tags;
+  if (category !== undefined) data.category = category;
+  if (visibility !== undefined) data.visibility = visibility;
+  if (isRecorded !== undefined) data.isRecorded = isRecorded;
+  if (scheduledFor !== undefined) data.scheduledFor = scheduledFor ? new Date(scheduledFor) : null;
+
+  const updated = await prisma.liveStream.update({ where: { id: stream.id }, data });
+  res.json(updated);
 });
 
 // ── GET STREAM ────────────────────────────────
@@ -184,6 +264,21 @@ router.get('/:streamId/stats', authenticate, async (req, res) => {
     superChatRevenue: superChatTotal._sum.amount || 0,
     superChatCount: superChatTotal._count
   });
+});
+
+// ── VIEWER COUNT ───────────────────────────────
+// NOTE: this reads LiveStream.viewerCount, a stored counter (updated
+// elsewhere via the socket room for the stream), not a live poll of
+// node-media-server. node-media-server tracks the RTMP *publish* session
+// (the broadcaster), not HLS/playback viewer sessions, so there is no
+// RTMP-side source for a live viewer count -- flagging rather than quietly
+// wiring this to something that doesn't track what it claims to.
+router.get('/:streamId/viewers', authenticate, async (req, res) => {
+  const stream = await prisma.liveStream.findUnique({ where: { id: req.params.streamId } });
+  if (!stream) return res.status(404).json({ error: 'Stream not found' });
+  if (stream.hostId !== req.user.id) return res.status(403).json({ error: 'Not authorized' });
+
+  res.json({ viewerCount: stream.viewerCount, peakViewers: stream.peakViewers });
 });
 
 module.exports = router;
