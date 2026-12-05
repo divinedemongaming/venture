@@ -300,6 +300,29 @@ router.post('/2fa/verify', authenticate, async (req, res) => {
   res.json({ message: '2FA enabled successfully' });
 });
 
+// Studio alias: Studio's authService calls POST /auth/2fa/confirm rather
+// than /2fa/verify above. Same handler logic, different path, kept as a
+// thin alias so both callers work without duplicating the TOTP check.
+router.post('/2fa/confirm', authenticate, async (req, res) => {
+  const { code } = req.body;
+  const pendingSecret = await redisGet(`2fa:pending:${req.user.id}`);
+
+  if (!pendingSecret) {
+    return res.status(400).json({ error: '2FA setup session expired. Please restart.' });
+  }
+
+  const valid = speakeasy.totp.verify({
+    secret: pendingSecret, encoding: 'base32', token: code, window: 1
+  });
+
+  if (!valid) return res.status(400).json({ error: 'Invalid code' });
+
+  await redisSet(`2fa:${req.user.id}`, pendingSecret, { EX: 365 * 24 * 3600 * 10 });
+  await redisDel(`2fa:pending:${req.user.id}`);
+
+  res.json({ message: '2FA enabled successfully' });
+});
+
 router.post('/2fa/disable', authenticate, async (req, res) => {
   const { password } = req.body;
   const user = await prisma.user.findUnique({ where: { id: req.user.id } });
