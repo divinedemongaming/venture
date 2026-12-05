@@ -56,7 +56,7 @@ function withSignedRtmpUrl(stream) {
 }
 
 // ── CREATE / START STREAM ─────────────────────
-router.post('/', authenticate, requireCreator, async (req, res) => {
+async function createStreamHandler(req, res) {
   const { title, description, thumbnailUrl, gameId, tags = [], category, visibility = 'PUBLIC', isRecorded = true, scheduledFor } = req.body;
 
   if (!title) return res.status(400).json({ error: 'Stream title required' });
@@ -83,7 +83,11 @@ router.post('/', authenticate, requireCreator, async (req, res) => {
     rtmpUrl: `${process.env.RTMP_SERVER_URL}/${stream.streamKey}?sign=${sign}`,
     instructions: 'Use OBS or Streamlabs with the RTMP URL and stream key to go live'
   });
-});
+}
+router.post('/', authenticate, requireCreator, createStreamHandler);
+// Studio alias: streamService.createStream() calls POST /live/create, not
+// POST /live/ -- same handler, both paths registered so neither caller 404s.
+router.post('/create', authenticate, requireCreator, createStreamHandler);
 
 // ── CREATOR'S STREAM LIST ─────────────────────
 router.get('/my-streams', authenticate, requireCreator, async (req, res) => {
