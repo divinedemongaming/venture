@@ -327,7 +327,7 @@ router.get('/creator/earnings', authenticate, requireCreator, async (req, res) =
 });
 
 // ── PAYOUT REQUEST ────────────────────────────
-router.post('/creator/payout', authenticate, requireCreator, auditLog('PAYOUT_REQUEST'), async (req, res) => {
+async function requestPayoutHandler(req, res) {
   const profile = await prisma.creatorProfile.findUnique({ where: { userId: req.user.id } });
 
   if (profile.pendingPayout < 25) {
@@ -368,7 +368,12 @@ router.post('/creator/payout', authenticate, requireCreator, auditLog('PAYOUT_RE
   });
 
   res.json({ payout, message: 'Payout initiated! Funds arrive within 2-3 business days.' });
-});
+}
+router.post('/creator/payout', authenticate, requireCreator, auditLog('PAYOUT_REQUEST'), requestPayoutHandler);
+// Studio alias: monetizationService.requestPayout() calls POST
+// /monetization/payouts/request, not /creator/payout -- same handler,
+// both paths registered so neither caller 404s.
+router.post('/payouts/request', authenticate, requireCreator, auditLog('PAYOUT_REQUEST'), requestPayoutHandler);
 
 // ── STUDIO DASHBOARD: OVERVIEW / BALANCE / TRANSACTIONS ──────
 // These three are reshapes of the data /creator/earnings already
