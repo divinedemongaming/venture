@@ -18,6 +18,7 @@ const logger = require('./utils/logger');
 const prisma = require('./db');
 const { initSocket } = require('./services/socket');
 const { connectRedis } = require('./services/redis');
+const { startMediaServer, stopMediaServer } = require('./services/mediaServer');
 
 const app = express();
 const server = http.createServer(app);
@@ -593,6 +594,9 @@ async function start() {
     initSocket(server);
     logger.info('✓ Socket.io initialized');
 
+    await startMediaServer();
+    logger.info('✓ RTMP media server started');
+
     server.listen(PORT, '0.0.0.0', () => {
       logger.info(`🚀 VENTURE API running on port ${PORT}`);
       logger.info(`📡 PostgreSQL connected - persistent storage enabled`);
@@ -605,6 +609,7 @@ async function start() {
 
 process.on('SIGTERM', async () => {
   logger.info('SIGTERM received, shutting down gracefully');
+  await stopMediaServer();
   await prisma.$disconnect();
   server.close(() => process.exit(0));
 });
