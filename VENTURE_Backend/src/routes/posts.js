@@ -141,7 +141,10 @@ router.delete('/:postId', authenticate, async (req, res) => {
 });
 
 // ── LIKE / UNLIKE ─────────────────────────────
-router.post('/:postId/like', authenticate, async (req, res) => {
+// Single toggle handler registered on both POST and DELETE: POST is the
+// primary (toggle) contract some clients use, DELETE is an explicit-unlike
+// alias other clients (VENTURE_Kids) call instead of re-POSTing.
+const toggleLike = async (req, res) => {
   const post = await prisma.post.findUnique({ where: { id: req.params.postId } });
   if (!post) return res.status(404).json({ error: 'Post not found' });
 
@@ -171,7 +174,10 @@ router.post('/:postId/like', authenticate, async (req, res) => {
   }
 
   res.json({ liked: true, likesCount: post.likesCount + 1 });
-});
+};
+
+router.post('/:postId/like', authenticate, toggleLike);
+router.delete('/:postId/like', authenticate, toggleLike);
 
 // ── COMMENTS ──────────────────────────────────
 router.get('/:postId/comments', optionalAuth, async (req, res) => {
